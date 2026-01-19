@@ -2,3 +2,4 @@
 /data/*
 !/.gitkeep
 .venv/
+src/__pycache__/
