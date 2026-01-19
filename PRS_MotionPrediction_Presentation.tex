@@ -1,0 +1,238 @@
+\documentclass[aspectratio=169]{beamer}
+
+\usetheme{Madrid}
+\usecolortheme{default}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{amsfonts}
+\usepackage{bm}
+\usepackage{hyperref}
+
+\title[Motion Prediction with GRU+MDN]{Motion Prediction with GRU + MDN\\Stanford Drone Dataset (SDD)}
+\author{Project Presentation}
+\institute{Motion-Prediction using SDD}
+\date{\today}
+
+\begin{document}
+
+% Title
+\begin{frame}
+  \titlepage
+\end{frame}
+
+% Agenda
+\begin{frame}{Agenda}
+  \begin{enumerate}
+    \item Problem and Motivation
+    \item Dataset Overview (SDD)
+    \item Preprocessing Pipeline
+    \item Model Architecture: GRU + MDN
+    \item Loss Function: Negative Log Likelihood
+    \item Training Procedure
+    \item Visualization and Inference
+    \item Limitations and Next Steps
+  \end{enumerate}
+\end{frame}
+
+% Problem and Motivation
+\begin{frame}{Problem and Motivation}
+  \textbf{Goal:} Predict multiple plausible future trajectories for moving agents (people, cyclists, vehicles).\\
+  \vspace{0.3cm}
+  \begin{itemize}
+    \item Real-world motion is uncertain and multi-modal.
+    \item Single-point predictions are brittle for branching decisions (e.g., left vs right).
+    \item We need a model that outputs a \textbf{distribution} over futures.
+  \end{itemize}
+  \vspace{0.3cm}
+  \textbf{Key idea:} Combine a temporal memory (GRU) with a probabilistic head (MDN).
+\end{frame}
+
+% Dataset Overview
+\begin{frame}{Stanford Drone Dataset (SDD)}
+  \begin{itemize}
+    \item Top-down drone videos of campus scenes (intersections, roundabouts, plazas).
+    \item Annotations are text files with bounding boxes over time.
+    \item For each track: \textbf{frame} index and \textbf{bbox} coordinates.
+  \end{itemize}
+  \vspace{0.3cm}
+  \textbf{Used features:}
+  \begin{itemize}
+    \item Center point: $x = (x_{min}+x_{max})/2$, $y = (y_{min}+y_{max})/2$.
+    \item Sorted by \textbf{track\_id} and \textbf{frame}.
+  \end{itemize}
+\end{frame}
+
+% Preprocessing
+\begin{frame}{Preprocessing Pipeline}
+  \begin{enumerate}
+    \item Load annotations and compute centers.
+    \item Subsample frames with stride $\texttt{SKIP}=5$ to reduce length and increase displacement magnitude.
+    \item Convert absolute positions to displacements (velocity-style):
+      $$\Delta x_t = x_t - x_{t-1},\quad \Delta y_t = y_t - y_{t-1}$$
+    \item Sliding windows of length $\texttt{OBS\_LEN}+\texttt{PRED\_LEN}$.
+    \item Store anchors for visualization:
+      \begin{itemize}
+        \item Start position of window.
+        \item Last observed absolute position.
+      \end{itemize}
+  \end{enumerate}
+\end{frame}
+
+% Data Windowing
+\begin{frame}{Sequence Windowing}
+  \textbf{Config:}
+  \begin{itemize}
+    \item Observation length: $\texttt{OBS\_LEN}=8$
+    \item Prediction length: $\texttt{PRED\_LEN}=12$
+    \item Sequence length: $20$ steps
+  \end{itemize}
+  \vspace{0.3cm}
+  \textbf{Input:} $\bm{x}_{1:8}$ (past displacements)\\
+  \textbf{Target:} $\bm{x}_{9:20}$ (future displacements)
+\end{frame}
+
+% Model Overview
+\begin{frame}{Model Overview: GRU + MDN}
+  \begin{itemize}
+    \item \textbf{GRU} encodes motion history to capture velocity and direction.
+    \item \textbf{MDN head} predicts a mixture of Gaussians for the next displacement.
+    \item Multi-modal output allows branching futures.
+  \end{itemize}
+  \vspace{0.2cm}
+  \textbf{Result:} GRU learns context, MDN translates to uncertainty.
+\end{frame}
+
+% GRU Details
+\begin{frame}{GRU Details}
+  \begin{itemize}
+    \item Input dimension: 2 (dx, dy)
+    \item Hidden dimension: 128
+    \item Uses last hidden state as summary
+  \end{itemize}
+  \vspace{0.3cm}
+  \textbf{Output:}
+  $$\bm{h}_{t} = \text{GRU}(\bm{x}_{1:t})$$
+\end{frame}
+
+% MDN Head Details
+\begin{frame}{MDN Head Outputs}
+  \textbf{For each Gaussian $k$ (total $K=5$):}
+  \begin{itemize}
+    \item Mixing weight $\pi_k$ (softmax over $K$)
+    \item Means $\mu_{x,k}, \mu_{y,k}$
+    \item Standard deviations $\sigma_{x,k}, \sigma_{y,k}$ (exp + clamp)
+    \item Correlation $\rho_k$ (tanh + clamp)
+  \end{itemize}
+  \vspace{0.2cm}
+  \textbf{Total outputs:} $6K$ parameters per time step.
+\end{frame}
+
+% MDN Equations
+\begin{frame}{MDN Probability Density}
+  We model the next displacement $\bm{x} = (x,y)$ using a Gaussian mixture:
+  $$p(\bm{x}) = \sum_{k=1}^{K} \pi_k\,\mathcal{N}(\bm{x}\mid \bm{\mu}_k, \bm{\Sigma}_k)$$
+  \vspace{0.3cm}
+  Each component has covariance:
+  $$\bm{\Sigma}_k = \begin{bmatrix}
+      \sigma_{x,k}^2 & \rho_k\sigma_{x,k}\sigma_{y,k}\\
+      \rho_k\sigma_{x,k}\sigma_{y,k} & \sigma_{y,k}^2
+    \end{bmatrix}$$
+\end{frame}
+
+% Loss Function
+\begin{frame}{Loss: Negative Log Likelihood}
+  \textbf{Objective:} maximize the likelihood of ground-truth displacements.
+  \vspace{0.2cm}
+  $$\mathcal{L} = -\frac{1}{N}\sum_{i=1}^{N}\log\left(\sum_{k=1}^{K}\pi_k\,\mathcal{N}(\bm{x}^{(i)}\mid \bm{\mu}_k, \bm{\Sigma}_k)\right)$$
+  \vspace{0.2cm}
+  \begin{itemize}
+    \item Uses log-sum-exp for numerical stability.
+    \item Penalizes confident predictions that miss the target.
+  \end{itemize}
+\end{frame}
+
+% Training Procedure
+\begin{frame}{Training Procedure}
+  \textbf{Setup:}
+  \begin{itemize}
+    \item Batch size: 64
+    \item Epochs: 13
+    \item Learning rate: 0.001
+    \item Optimizer: Adam
+  \end{itemize}
+  \vspace{0.2cm}
+  \textbf{Autoregressive teacher forcing:}
+  \begin{itemize}
+    \item Predict step $t$ from current input window.
+    \item Append ground-truth displacement to input and slide window.
+    \item Average loss across future horizon.
+  \end{itemize}
+\end{frame}
+
+% Visualization
+\begin{frame}{Visualization on Video Frame}
+  \begin{itemize}
+    \item Pick an entity near the frame center.
+    \item Reconstruct past trajectory from anchor + cumulative displacements.
+    \item Sample multiple futures from MDN to create a \textbf{fan} of trajectories.
+  \end{itemize}
+  \vspace{0.2cm}
+  \textbf{Color coding:}
+  \begin{itemize}
+    \item Past path: green
+    \item Current position: yellow
+    \item Predicted futures: red fan with transparency
+  \end{itemize}
+\end{frame}
+
+% Sampling Procedure
+\begin{frame}{Sampling from the MDN}
+  \begin{enumerate}
+    \item Sample component index $k \sim \text{Categorical}(\pi)$.
+    \item Sample $(x,y)$ from the corresponding bivariate normal.
+    \item Feed sampled displacement back into the GRU window.
+  \end{enumerate}
+  \vspace{0.2cm}
+  \textbf{Result:} Diverse possible futures rather than a single path.
+\end{frame}
+
+% Qualitative Expectations
+\begin{frame}{Qualitative Expectations}
+  \begin{itemize}
+    \item Straight paths: low-variance Gaussians aligned with velocity.
+    \item Intersections: multiple modes capturing turns.
+    \item Slow/stopping: small mean with tight variance.
+  \end{itemize}
+  \vspace{0.2cm}
+  \textbf{Interpretation:} Each Gaussian can represent a behavioral hypothesis.
+\end{frame}
+
+% Limitations
+\begin{frame}{Limitations}
+  \begin{itemize}
+    \item No explicit social interaction modeling (agents treated independently).
+    \item Only short-term horizon (12 steps) and fixed stride.
+    \item Pixel coordinate space; no map or scene semantics.
+    \item Predicts for a single random entity. 
+  \end{itemize}
+\end{frame}
+
+% Next Steps
+\begin{frame}{Next Steps}
+  \begin{itemize}
+    \item Condition on scene context (semantic maps).
+  \end{itemize}
+\end{frame}
+
+\begin{frame}{References}
+  \begin{itemize}
+    \item Social LSTM (CVPR16)
+    \item Bishop, 1994: Mixture Density Networks
+    \item SDD details: \href{https://deepwiki.com/realcrane/Human-Trajectory-Prediction-via-Neural-Social-Physics/2.1-stanford-drone-dataset-(sdd)}{deepwiki SDD}
+    \item MDN tutorial: \href{https://edwardlib.org/tutorials/mixture-density-network}{edwardlib MDN}
+  \end{itemize}
+\end{frame}
+
+
+\end{document}
